@@ -22,6 +22,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/core/diag_dispatch_counts.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -401,6 +402,14 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         } else {
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+            diag_dispatch::add(diag_dispatch::fops_calls);
+            if (tp.pairs <= 8) diag_dispatch::add(diag_dispatch::fops_pairs_le8);
+            else if (tp.pairs <= 192) diag_dispatch::add(diag_dispatch::fops_pairs_9_192);
+            else if (tp.pairs <= 1024) diag_dispatch::add(diag_dispatch::fops_pairs_193_1024);
+            else diag_dispatch::add(diag_dispatch::fops_pairs_1025p);
+            if (n <= 1) diag_dispatch::add(diag_dispatch::fops_T1);
+            else if (n <= 8) diag_dispatch::add(diag_dispatch::fops_T2_8);
+            else diag_dispatch::add(diag_dispatch::fops_T9p);
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);

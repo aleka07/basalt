@@ -13,6 +13,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag_dispatch_counts.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -408,6 +409,12 @@ bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void*
 
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream) {
+    diag_dispatch::add(diag_dispatch::dense_sk_calls);
+    if (ncols <= 4) diag_dispatch::add(diag_dispatch::dense_sk_ncols_1_4);
+    else if (ncols <= 8) diag_dispatch::add(diag_dispatch::dense_sk_ncols_5_8);
+    else diag_dispatch::add(diag_dispatch::dense_sk_ncols_9p);
+    if (n_in == 2048) diag_dispatch::add(diag_dispatch::dense_sk_nin_2048);
+    else diag_dispatch::add(diag_dispatch::dense_sk_nin_4096);
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) launch_ch<4>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
     else launch_ch<8>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);

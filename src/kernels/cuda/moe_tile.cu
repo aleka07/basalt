@@ -8,6 +8,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag_dispatch_counts.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
 #include <cuda_bf16.h>
@@ -297,9 +298,15 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
+    diag_dispatch::add(diag_dispatch::gate_up_calls);
+    if (p.pairs <= 8) diag_dispatch::add(diag_dispatch::gate_up_pairs_le8);
+    else if (p.pairs <= 192) diag_dispatch::add(diag_dispatch::gate_up_pairs_9_192);
+    else if (p.pairs <= 1024) diag_dispatch::add(diag_dispatch::gate_up_pairs_193_1024);
+    else diag_dispatch::add(diag_dispatch::gate_up_pairs_1025p);
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
+        diag_dispatch::add(diag_dispatch::gate_up_mxfp8);
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
                    reinterpret_cast<uint32_t*>(xh));
@@ -312,25 +319,32 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     }
     if (compact_sm()) {
         launch_rows_f16(x, rows, xh, s);
-        if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact>(e, p, xh, h, s);
-        else gate_up_one<GateUpCompact>(e, p, xh, h, s);
+        if (p.pairs < kCompactGateUp) { diag_dispatch::add(diag_dispatch::gate_up_smallbulk); gate_up_one<GateUpSmallBulk>(e, p, xh, h, s); }
+        else if (p.pairs <= kMidGateUp) { diag_dispatch::add(diag_dispatch::gate_up_midcompact); gate_up_one<GateUpMidCompact>(e, p, xh, h, s); }
+        else { diag_dispatch::add(diag_dispatch::gate_up_compact); gate_up_one<GateUpCompact>(e, p, xh, h, s); }
     } else if (p.pairs <= kSmallGateUp) {
+        diag_dispatch::add(diag_dispatch::gate_up_small);
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         launch_rows_f16(x, rows, xh, s);
-        if (p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
-        else gate_up_one<GateUp>(e, p, xh, h, s);
+        if (p.pairs <= kBulkGateUp) { diag_dispatch::add(diag_dispatch::gate_up_smallbulk); gate_up_one<GateUpSmallBulk>(e, p, xh, h, s); }
+        else if (p.pairs <= kMidGateUp) { diag_dispatch::add(diag_dispatch::gate_up_mid); gate_up_one<GateUpMid>(e, p, xh, h, s); }
+        else { diag_dispatch::add(diag_dispatch::gate_up_gate); gate_up_one<GateUp>(e, p, xh, h, s); }
     }
     check("moe gate_up_tile");
 }
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
+    diag_dispatch::add(diag_dispatch::down_calls);
+    if (p.pairs <= 16) diag_dispatch::add(diag_dispatch::down_pairs_le16);
+    else if (p.pairs <= 128) diag_dispatch::add(diag_dispatch::down_pairs_17_128);
+    else if (p.pairs <= 1024) diag_dispatch::add(diag_dispatch::down_pairs_129_1024);
+    else diag_dispatch::add(diag_dispatch::down_pairs_1025p);
     check_shape(e, p, "moe down_tile");
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
+        diag_dispatch::add(diag_dispatch::down_mxfp8);
         if (e.ff == 256) {
             if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
             else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
@@ -346,16 +360,19 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         return;
     }
     if (e.ff == 256) {
-        if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
-        else down_one<256, DownWide256>(e, p, h, y, s);
+        if (p.pairs < kWideDown) { diag_dispatch::add(diag_dispatch::down_256); down_one<256, Down256>(e, p, h, y, s); }
+        else { diag_dispatch::add(diag_dispatch::down_wide256); down_one<256, DownWide256>(e, p, h, y, s); }
     } else if (compact_sm()) {
-        if (p.pairs < kCompactDown) down_one<kFf, DownBulk>(e, p, h, y, s);
-        else down_one<kFf, DownWide>(e, p, h, y, s);
+        if (p.pairs < kCompactDown) { diag_dispatch::add(diag_dispatch::down_compact); down_one<kFf, DownBulk>(e, p, h, y, s); }
+        else { diag_dispatch::add(diag_dispatch::down_wide); down_one<kFf, DownWide>(e, p, h, y, s); }
     } else if (p.pairs <= kSmallDown) {
+        diag_dispatch::add(diag_dispatch::down_small);
         down_one<kFf, DownBulk64>(e, p, h, y, s);
     } else if (p.pairs <= kMidDown) {
+        diag_dispatch::add(diag_dispatch::down_bulk128);
         down_one<kFf, DownBulk128>(e, p, h, y, s);
     } else {
+        diag_dispatch::add(diag_dispatch::down_bulk64t16);
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
     }
     check("moe down_tile");
