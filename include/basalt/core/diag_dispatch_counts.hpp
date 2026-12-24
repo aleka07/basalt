@@ -9,7 +9,7 @@
 
 namespace basalt::diag_dispatch {
 
-inline std::atomic<std::uint64_t> g_counts[128];
+static std::atomic<std::uint64_t> g_counts[128];
 
 enum Id : int {
     hc_read_T1_xq, hc_read_T2_4_xq, hc_read_T5_8_xq, hc_read_T9_16_xq, hc_read_T17p_xq,
@@ -53,6 +53,6 @@ struct Dumper {
         std::fclose(f);
     }
 };
-inline Dumper g_dumper;
+static Dumper g_dumper;
 
 }  // namespace basalt::diag_dispatch
