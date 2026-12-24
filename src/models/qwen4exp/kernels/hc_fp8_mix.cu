@@ -24,6 +24,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/core/diag_dispatch_counts.hpp"
 #include "hc_fp8_mix_internal.hpp"
 
 #include <cstdio>
@@ -168,6 +169,7 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     const dim3 grid(G::kTotal / S::kBlockRows);
     const UpOutput output{s.normalized, r.mixed, m};
     const float* staged = stage ? s.staged : nullptr;
+    diag_dispatch::add(diag_dispatch::hc_launch_grouped_up);
     if (plain)
         kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
                                                      reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
@@ -234,6 +236,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
     if (m <= 80) {
+        diag_dispatch::add(diag_dispatch::hc_launch_grouped_up);
         constexpr auto kernel = grouped_up_kernel<Sg, 16, false>;
         const int bytes = prepare_shared<S::kSharedBytes, kernel>();
         FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16)), dim3(S::kThreads),
@@ -297,11 +300,23 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+    if (a.xq != nullptr) {
+        if (a.T <= 1) diag_dispatch::add(diag_dispatch::hc_read_T1_xq);
+        else if (a.T <= 4) diag_dispatch::add(diag_dispatch::hc_read_T2_4_xq);
+        else if (a.T <= 8) diag_dispatch::add(diag_dispatch::hc_read_T5_8_xq);
+        else if (a.T <= 16) diag_dispatch::add(diag_dispatch::hc_read_T9_16_xq);
+        else diag_dispatch::add(diag_dispatch::hc_read_T17p_xq);
+    } else {
+        diag_dispatch::add(diag_dispatch::hc_read_no_xq);
+    }
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr) {
+        diag_dispatch::add(diag_dispatch::hc_launch_native_q8_1);
+        native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    }
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }

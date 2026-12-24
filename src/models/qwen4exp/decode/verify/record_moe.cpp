@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_dispatch_counts.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -81,6 +82,14 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         ex.ff = (int) f.n_ff;
         ex.type = tty;
         const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        diag_dispatch::add(diag_dispatch::rmoe_calls);
+        if (tp.pairs <= 8) diag_dispatch::add(diag_dispatch::rmoe_pairs_le8);
+        else if (tp.pairs <= 192) diag_dispatch::add(diag_dispatch::rmoe_pairs_9_192);
+        else if (tp.pairs <= 1024) diag_dispatch::add(diag_dispatch::rmoe_pairs_193_1024);
+        else diag_dispatch::add(diag_dispatch::rmoe_pairs_1025p);
+        if (n <= 1) diag_dispatch::add(diag_dispatch::rmoe_T1);
+        else if (n <= 8) diag_dispatch::add(diag_dispatch::rmoe_T2_8);
+        else diag_dispatch::add(diag_dispatch::rmoe_T9p);
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
