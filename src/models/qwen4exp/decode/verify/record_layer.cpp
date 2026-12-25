@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -315,7 +316,22 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
+    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
+    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
+    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
+    // not where the shared expert's fused one-token kernel dots it
+    const bool will_route = dec_hc && router_hc;
+    const bool sh_pair = !g.dense() && !will_route && router_multi && !sh_read && w_gi != nullptr &&
+                         w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
+                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+                                                         (int) N, (int) g.ffn_width()));
+    // 2048-wide FP8 FFN read: fuse the shared expert's q8_1 rows and the NVFP4 gate/up f16 rows into the up epilogue
+    const bool ffn_fp8 = !g.dense() && dec_hc && !router_hc && N == 2048 && n <= 16 &&
+                         hc_fp8_mix_has(wd[1]->data) && hc_fp8_mix_has(wu[1]->data);
+    const bool ffn_q8 = ffn_fp8 && hc_fused_q8_rows_ok() && sh_pair;
+    ffn_xh_ = ffn_fp8 && basalt::kernels::moe::gate_up_reads_rows(v_.tile_type(l), (int) N, n * (int) K);
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
@@ -336,6 +352,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.xq_sh = v_.sh_xq_;
                 }
                 routed = true;
+            } else {
+                if (ffn_q8) h.xq = sh_fork ? v_.sh_xq_ : v_.xq_;
+                if (ffn_xh_) h.xh = v_.xh16_;
             }
             const WeightRef* next_norm = nullptr;
             if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
@@ -360,15 +379,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
-    // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
-    // not where the shared expert's fused one-token kernel dots it
-    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
-    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
-    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
-    const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
-                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
-                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
-                                                         (int) N, (int) g.ffn_width()));
     if (routed) {
     } else if (router_multi) {
         try {
@@ -506,8 +516,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.ffn_width(), sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else
-                shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.ffn_width(), sh_stream,
+                shared_expert_multi(n, ffn_q8 ? nullptr : xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data,
+                                    v_.sh_gate_, v_.sh_up_, v_.sh_g_, v_.shared_, N, g.ffn_width(), sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();

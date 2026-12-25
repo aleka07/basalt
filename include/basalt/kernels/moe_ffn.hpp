@@ -60,6 +60,11 @@ struct TilePlan {
     const int32_t* tok = nullptr;
     int pairs = 0;
 };
+/// Whether gate_up_tile packs FP32 rows into `xh` via rows_kernel for this weight type, hidden width and pair count
+/// on the current device (NVFP4 only; false for MXFP8 and for discrete single-token windows that stage FP32 directly).
+bool gate_up_reads_rows(int type, int hidden, int pairs);
+/// `x` may be null only when gate_up_reads_rows(e.type, e.hidden, p.pairs) is true and `xh` already holds the packed
+/// f16 rows at xt::xh_pos.
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 

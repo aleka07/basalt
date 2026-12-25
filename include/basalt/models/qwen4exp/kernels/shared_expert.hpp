@@ -70,6 +70,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// A null `gate_inp_bf16`: `g` already holds the per-token gate inputs (bf16_gemv_fp32_mmvf's, as from the router's
 /// bf16_gemv_fp32_mmvf_pair launch), ready once `g_ready` (an event, optional) is: the stream waits for it before the
 /// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
+/// With a null `gate_inp_bf16`, `x` may also be null when `nw.q8_1` already holds `n_tok` Q8_1 rows of `x`.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, void* g_ready = nullptr);

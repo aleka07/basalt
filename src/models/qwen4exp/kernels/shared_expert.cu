@@ -142,22 +142,24 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
             c.step_t0 += t0;
-            shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
-                                gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
-                                n_ff, stream, g_ready);
+            shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x != nullptr ? x + (size_t) t0 * n_embd : nullptr, c,
+                                gate_inp_bf16, gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0,
+                                out + (size_t) t0 * n_embd, n_embd, n_ff, stream, g_ready);
         }
         return;
     }
-    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+        (x == nullptr && gate_inp_bf16 != nullptr))
         throw std::invalid_argument("shared_expert_multi: needs tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     if (n_tok == 1 && nw.step == nullptr && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
-        if (gate_inp_bf16 == nullptr) throw std::invalid_argument("shared_expert_multi: the fused one-token path dots its gate");
+        if (x == nullptr || gate_inp_bf16 == nullptr)
+            throw std::invalid_argument("shared_expert_multi: the fused one-token path needs x and its gate");
         native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
                          (int) n_ff, stream);
         return;
     }
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (x != nullptr) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};

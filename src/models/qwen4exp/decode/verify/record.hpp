@@ -107,6 +107,7 @@ struct Verifier::WindowRecorder {
     void flush_comb();
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool ffn_xh_ = false;   // the FFN read packed NVFP4 f16 activation rows into xh16_ for post's gate_up_tile
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;

@@ -314,14 +314,14 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
                    cudaStream_t s) {
     constexpr bool bulk = H == kHidden;   // the full-K bulk shape is 2048 only
     if (compact_sm()) {
-        launch_rows_f16(x, rows, H, xh, s);
+        if (x != nullptr) launch_rows_f16(x, rows, H, xh, s);
         if (bulk && p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact<H>>(e, p, xh, h, s);
         else gate_up_one<GateUpCompact<H>>(e, p, xh, h, s);
     } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
         gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
     } else {
-        launch_rows_f16(x, rows, H, xh, s);
+        if (x != nullptr) launch_rows_f16(x, rows, H, xh, s);
         if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
         else gate_up_one<GateUp<H>>(e, p, xh, h, s);
@@ -345,9 +345,20 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
 
 }  // namespace
 
+bool gate_up_reads_rows(int type, int hidden, int pairs) {
+    if (type != xt::kNvfp4 || pairs <= 0) return false;
+    if (hidden != kHidden && hidden != kOrnWidth) return false;
+    return compact_sm() || pairs > (hidden == kHidden ? kSmallGateUp : kBulkGateUp);
+}
+
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
+    if (x == nullptr && !gate_up_reads_rows(e.type, e.hidden, p.pairs)) {
+        basalt::log::error("basalt", "moe gate_up_tile: null x requires pre-packed NVFP4 f16 rows (type %d, pairs %d)",
+                           e.type, p.pairs);
+        std::abort();
+    }
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
