@@ -152,7 +152,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
         (a.xq_sh && !a.w_router) || (a.c_parts && (a.T != 1 || !a.apply || !a.c_w || a.c_k < 1 || a.c_k > 16)) ||
-        ((a.i8_down == nullptr) != (a.i8_up == nullptr))) {
+        a.xh != nullptr || ((a.i8_down == nullptr) != (a.i8_up == nullptr))) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments or unsupported device");
         std::exit(1);
     }
@@ -214,7 +214,8 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.lo || !a.rs || !a.mixed || !a.xn ||
-        (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) || (a.apply && a.inj_prev == a.inject_out)) {
+        a.xh != nullptr || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
+        (a.apply && a.inj_prev == a.inject_out)) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide int8-row read");
         std::exit(1);
     }
@@ -277,7 +278,7 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
-        (a.xq_sh && !a.w_router)) {
+        (a.xq_sh && !a.w_router) || a.xh != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide 8-bit read");
         std::exit(1);
     }

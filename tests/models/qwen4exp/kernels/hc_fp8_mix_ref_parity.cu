@@ -29,6 +29,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -220,6 +221,8 @@ struct Dev {
     uint16_t* winj;
     uint8_t* xq;    // mixed's q8_1 rows [TM][H / 32][36]
     uint8_t* xq2;   // the same rows quantized apart from the read
+    uint16_t* xh;   // mixed's NVFP4 f16 rows at xt::xh_pos [TM][H]
+    uint16_t* xh2;  // the same rows packed apart from the read
     std::vector<DevWeights> sets;
 };
 
@@ -228,6 +231,15 @@ struct Out {
     std::vector<uint8_t> xq;
 };
 constexpr int kXqRow = H / 32 * 36;
+constexpr int kXhRow = H * 2;
+
+__global__ void ref_pack_xh_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const int g = i >> 3, j = i & 7;
+    const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
 
 HcFusedArgs args(const Dev& d, int T, Mode mode, bool inject, int tok0, int set, bool in_place) {
     HcFusedArgs a;
@@ -383,6 +395,8 @@ void clear_outputs(const Dev& d, uint8_t poison) {
     CK(cudaMemset(d.injout, poison, (size_t) TM * S4 * 4));
     CK(cudaMemset(d.xq, poison, (size_t) TM * kXqRow));
     CK(cudaMemset(d.xq2, (uint8_t) ~poison, (size_t) TM * kXqRow));
+    CK(cudaMemset(d.xh, poison, (size_t) TM * kXhRow));
+    CK(cudaMemset(d.xh2, (uint8_t) ~poison, (size_t) TM * kXhRow));
     CK(cudaMemcpy(d.Rw, d.R, (size_t) TM * D * 4, cudaMemcpyDeviceToDevice));
     CK(cudaDeviceSynchronize());   // the reads run on a non-blocking stream
 }
@@ -438,30 +452,46 @@ std::array<size_t, 4> differ(const Out& a, const Out& b, bool inject) {
     return n;
 }
 
-// The dispatch's read with its q8_1 rows (hc_fp8_mix_read's own quantization) at T tokens: the mixed rows it returns,
-// the q8_1 bytes that differ from those rows quantized apart, and the q8_1 bytes written past the window's rows
+// The dispatch's read with its q8_1 and/or NVFP4 f16 rows at T tokens: the mixed rows it returns,
+// bytes that differ from those rows quantized/packed apart, and bytes written past the window's rows.
 struct XqCheck {
     std::vector<float> mixed;
-    size_t differ = 0, past = 0;
+    size_t differ = 0, past = 0, xh_differ = 0, xh_past = 0;
 };
-XqCheck dispatch_xq(const Dev& d, int T, Mode mode, bool inject) {
+XqCheck dispatch_xq(const Dev& d, int T, Mode mode, bool inject, bool want_xq = true, bool want_xh = true) {
     constexpr uint8_t kPoison = 0xff;
     clear_outputs(d, kPoison);
     HcFusedArgs a = args(d, T, mode, inject, 0, 0, false);
-    a.xq = d.xq;
+    a.xq = want_xq ? d.xq : nullptr;
+    a.xh = want_xh ? d.xh : nullptr;
     read_route(a, 0, test_stream());
-    native_quantize_q8_1(d.mixed, d.xq2, H, T, test_stream());
+    if (want_xq) native_quantize_q8_1(d.mixed, d.xq2, H, T, test_stream());
+    if (want_xh) {
+        const int words = T * H / 2;
+        ref_pack_xh_kernel<<<(unsigned) ((words + 255) / 256), 256, 0, test_stream()>>>(
+            d.mixed, words, reinterpret_cast<uint32_t*>(d.xh2));
+    }
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     XqCheck x;
     x.mixed.resize((size_t) T * H);
-    std::vector<uint8_t> got((size_t) TM * kXqRow), apart(got.size());
     CK(cudaMemcpy(x.mixed.data(), d.mixed, x.mixed.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(got.data(), d.xq, got.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(apart.data(), d.xq2, apart.size(), cudaMemcpyDeviceToHost));
-    const size_t window = (size_t) T * kXqRow;
-    for (size_t i = 0; i < window; ++i) x.differ += got[i] != apart[i];
-    for (size_t i = window; i < got.size(); ++i) x.past += got[i] != kPoison;
+    if (want_xq) {
+        std::vector<uint8_t> got((size_t) TM * kXqRow), apart(got.size());
+        CK(cudaMemcpy(got.data(), d.xq, got.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(apart.data(), d.xq2, apart.size(), cudaMemcpyDeviceToHost));
+        const size_t window = (size_t) T * kXqRow;
+        for (size_t i = 0; i < window; ++i) x.differ += got[i] != apart[i];
+        for (size_t i = window; i < got.size(); ++i) x.past += got[i] != kPoison;
+    }
+    if (want_xh) {
+        std::vector<uint8_t> got((size_t) TM * kXhRow), apart(got.size());
+        CK(cudaMemcpy(got.data(), d.xh, got.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(apart.data(), d.xh2, apart.size(), cudaMemcpyDeviceToHost));
+        const size_t window = (size_t) T * kXhRow;
+        for (size_t i = 0; i < window; ++i) x.xh_differ += got[i] != apart[i];
+        for (size_t i = window; i < got.size(); ++i) x.xh_past += got[i] != kPoison;
+    }
     return x;
 }
 
@@ -603,6 +633,8 @@ int main_(int argc, char** argv) {
     CK(cudaMalloc(&d.injout, (size_t) TM * S4 * 4));
     CK(cudaMalloc(&d.xq, (size_t) TM * kXqRow));
     CK(cudaMalloc(&d.xq2, (size_t) TM * kXqRow));
+    CK(cudaMalloc(&d.xh, (size_t) TM * kXhRow));
+    CK(cudaMalloc(&d.xh2, (size_t) TM * kXhRow));
     const int sets = do_bench ? kColdSets : 1;
     for (int i = 0; i < sets; ++i) {
         DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us), i == 0 ? d.wn : upload(in.wn),
@@ -625,15 +657,20 @@ int main_(int argc, char** argv) {
             for (int t = 0; t < TM; ++t) ref.push_back(reference(in, w, mode, inject, t));
             std::vector<Out> alone(TM);
             for (int t = 0; t < TM; ++t) alone[t] = run(d, 1, mode, inject, t);
-            size_t xq_differ = 0, xq_past = 0;
+            size_t xq_differ = 0, xq_past = 0, xh_differ = 0, xh_past = 0;
             for (int T = 1; T <= TM; ++T) {
                 const Out o = run(d, T, mode, inject, 0);
                 for (const auto* v : {&o.Rout, &o.mixed, &o.inject}) record.insert(record.end(), v->begin(), v->end());
-                const XqCheck x = dispatch_xq(d, T, mode, inject);
-                xq_differ += x.differ;
-                xq_past += x.past;
-                if (!same(x.mixed.data(), o.mixed.data(), o.mixed.size())) fail("mixed with q8_1 rows", mode, inject, T, -1);
-                if (x.differ + x.past != 0) fail("q8_1 rows", mode, inject, T, -1, (double) x.differ, (double) x.past);
+                for (int mask = 1; mask <= 3; ++mask) {
+                    const XqCheck x = dispatch_xq(d, T, mode, inject, (mask & 1) != 0, (mask & 2) != 0);
+                    xq_differ += x.differ;
+                    xq_past += x.past;
+                    xh_differ += x.xh_differ;
+                    xh_past += x.xh_past;
+                    if (!same(x.mixed.data(), o.mixed.data(), o.mixed.size())) fail("mixed with fused outputs", mode, inject, T, -mask);
+                    if (x.differ + x.past != 0) fail("q8_1 rows", mode, inject, T, -mask, (double) x.differ, (double) x.past);
+                    if (x.xh_differ + x.xh_past != 0) fail("xh f16 rows", mode, inject, T, -mask, (double) x.xh_differ, (double) x.xh_past);
+                }
                 for (int t = 0; t < T; ++t) {
                     const Ref& r = ref[t];
                     double mx, rms, smax = 0;
@@ -661,9 +698,8 @@ int main_(int argc, char** argv) {
                         fail("width invariance", mode, inject, T, t);
                 }
             }
-            std::printf("mode %-5s inject %d: the dispatch's q8_1 rows at T 1..%d, bytes that differ from its mixed rows "
-                        "quantized apart: %zu, bytes written past the window: %zu\n", mode_name(mode), inject, TM, xq_differ,
-                        xq_past);
+            std::printf("mode %-5s inject %d: the dispatch's fused outputs at T 1..%d, q8_1 diff %zu past %zu, xh diff %zu past %zu\n",
+                        mode_name(mode), inject, TM, xq_differ, xq_past, xh_differ, xh_past);
             // the stream and encoded routes forced at T 1..2, out of place and in place: every output bitwise
             std::array<size_t, 4> total{};
             for (int T = 1; T <= kStreamKernelColumns; ++T)

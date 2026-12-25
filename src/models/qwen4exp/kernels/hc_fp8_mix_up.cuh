@@ -22,14 +22,11 @@ struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, 32, Sg::kUpGroup, Tokens / 1
     static constexpr int kSharedBytes = kNormalizedOffset + Tokens * 32 * 2;
 };
 
-// Scales and normalized values enter shared memory with the first K group.
-// Latent (the stream route): the rank vector arrives as FP32 values (finish_small_down's SiLU outputs) and is quantized
-// here as finish_small_down quantizes it; the staged rows are copied to `updated`.
-template <class Sg, int Tokens, bool Latent>
+// Scales and normalized values enter shared memory with the first K group (encoded route for 16 < m <= 80).
+template <class Sg, int Tokens>
 __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* input, const float* input_scales,
                                                             const std::uint8_t* weights, const Bf* weight_scales,
-                                                            UpOutput output, const float* latent, const float* staged,
-                                                            float* updated) {
+                                                            UpOutput output) {
     using S = GroupedUpSchedule<Sg, Tokens>;
     constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Groups = Sg::kRank / Group;
     constexpr int Threads = S::kThreads;
@@ -43,14 +40,12 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     auto* normalized = reinterpret_cast<Bf*>(shared + S::kNormalizedOffset);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int row_begin = blockIdx.x * Rows;
-    if constexpr (!Latent) {   // blockIdx.y: the window's tile of Tokens columns (a column's products are its own)
-        const int c0 = (int) blockIdx.y * Tokens;
-        input += (std::size_t) c0 * Sg::kRank;
-        input_scales += (std::size_t) c0 * Groups;
-        output.z += (std::int64_t) c0 * Sg::kTotal;
-        output.x += (std::int64_t) c0 * Sg::kWidth;
-        output.columns = min(Tokens, output.columns - c0);
-    }
+    const int c0 = (int) blockIdx.y * Tokens;
+    input += (std::size_t) c0 * Sg::kRank;
+    input_scales += (std::size_t) c0 * Groups;
+    output.z += (std::int64_t) c0 * Sg::kTotal;
+    output.x += (std::int64_t) c0 * Sg::kWidth;
+    output.columns = min(Tokens, output.columns - c0);
     const auto stage_weight = [&](int slot, int group) {
 #pragma unroll
         for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
@@ -63,7 +58,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     };
     const auto stage_input = [&](int slot, int group) {
 #pragma unroll
-        for (int i = 0; i < (Latent ? 0 : Tokens * (Group / 16) / Threads); ++i) {
+        for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {
             const int row = tid / (Group / 16) + i * Threads / (Group / 16);
             const int k = tid % (Group / 16) * 16;
             const bool valid = row < output.columns;
@@ -71,7 +66,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                           input + (valid ? row : 0) * Sg::kRank + group * Group + k, valid ? 16 : 0);
         }
         if (group == 0) {
-            if (!Latent && tid < Tokens * Groups / 4) {
+            if (tid < Tokens * Groups / 4) {
                 const int bytes = min(16, max(0, (output.columns * Groups - tid * 4) * 4));
                 cp_async_zfill<16, Cache::ca>(scales + tid * 4, input_scales + (bytes ? tid * 4 : 0), bytes);
             }
@@ -101,31 +96,6 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     wait_for_dependencies();
     stage_input(0, 0);
     cp_commit();
-    if constexpr (Latent) {
-        static_assert(Groups == 1 && 2 * Threads == Sg::kRank);
-        __shared__ float maxima[Threads / 32];
-        for (int t = 0; t < output.columns; ++t) {
-            const float v0 = latent[t * Sg::kRank + tid], v1 = latent[t * Sg::kRank + Threads + tid];
-            const float m = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
-            if (lane == 0) maxima[warp] = m;
-            __syncthreads();
-            float maximum = maxima[0];
-#pragma unroll
-            for (int i = 1; i < Threads / 32; ++i) maximum = fmaxf(maximum, maxima[i]);
-            const float scale = maximum > 0 ? maximum / 448.F : 0.F;
-            const float inverse = scale > 0 ? 1.F / scale : 0.F;
-            x[t * Group + fp8_mma_shared_byte<S>(t, tid)] = __nv_cvt_float_to_fp8(v0 * inverse, __NV_SATFINITE, __NV_E4M3);
-            x[t * Group + fp8_mma_shared_byte<S>(t, Threads + tid)] =
-                __nv_cvt_float_to_fp8(v1 * inverse, __NV_SATFINITE, __NV_E4M3);
-            if (tid == 0) scales[t] = scale;
-            __syncthreads();
-        }
-        if (staged != nullptr && tid < 32 * output.columns) {
-            const int t = tid / 32, stream = tid % 32 / 8, f = tid % 8;
-            const std::int64_t at = std::int64_t(t) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams + f;
-            updated[at] = staged[at];
-        }
-    }
     if constexpr (Groups > 1) {
         stage_input(1, 1);
         cp_commit();
@@ -264,13 +234,13 @@ __global__ __launch_bounds__(128, 4) void grouped_up_wide_kernel(const std::uint
     }
 }
 
-// Fused up product + Q8_1 quantization epilogue for m <= 16:
+// Up product for m <= 16 with optional Q8_1 quantization and NVFP4 f16 row packing in the epilogue:
 // Rows = 128 (32 features x 4 streams) -> 64 CTAs, 256 threads (1 warp T x 8 warps R).
-// Each CTA owns one exact 32-element Q8_1 block for every token in the tile and writes xq directly from registers,
-// eliminating the separate native_quantize_q8_1 launch and mixed global round-trip.
+// Each CTA owns one exact 32-element Q8_1 block and two 16-element f16 groups per token in registers,
+// writing xq and xh directly without separate quantization or packing launches.
 template <class Sg>
-struct GroupedUpQ8Schedule : Fp8A8MmaSchedule<16, 128, Sg::kUpGroup, 1, 8, 2, 1, Cache::cg, Cache::ca,
-                                              Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
+struct GroupedUp128Schedule : Fp8A8MmaSchedule<16, 128, Sg::kUpGroup, 1, 8, 2, 1, Cache::cg, Cache::ca,
+                                               Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
     static constexpr int kWBytes = 128 * Sg::kUpGroup;                        // 32768
     static constexpr int kXBytes = 16 * Sg::kUpGroup;                         // 4096
     static constexpr int kScaleOffset = kWBytes + kXBytes;                    // 36864
@@ -286,11 +256,12 @@ struct alignas(4) HcQ81Block {
 static_assert(sizeof(HcQ81Block) == 36);
 
 template <class Sg, bool Latent>
-__global__ __launch_bounds__(256, 2) void grouped_up_q8_kernel(const std::uint8_t* input, const float* input_scales,
-                                                               const std::uint8_t* weights, const Bf* weight_scales,
-                                                               UpOutput output, const float* latent, const float* staged,
-                                                               float* updated, void* xq_out) {
-    using S = GroupedUpQ8Schedule<Sg>;
+__global__ __launch_bounds__(256, 2) void grouped_up_128_kernel(const std::uint8_t* input, const float* input_scales,
+                                                                const std::uint8_t* weights, const Bf* weight_scales,
+                                                                UpOutput output, const float* latent,
+                                                                const float* staged, float* updated, void* xq_out,
+                                                                std::uint32_t* xh_out) {
+    using S = GroupedUp128Schedule<Sg>;
     constexpr int Rows = S::kBlockRows, Tokens = S::kBlockTokens, Group = Sg::kUpGroup, Threads = S::kThreads;
     constexpr int Features = Rows / Sg::kStreams;   // 32
     static_assert(Sg::kRank == Group && Rows == 128 && Features == 32 && Threads == 256);
@@ -388,13 +359,15 @@ __global__ __launch_bounds__(256, 2) void grouped_up_q8_kernel(const std::uint8_
         }
     }
     __syncthreads();   // w and x are fully consumed; alias shared[0..8192) for gated outputs
+    // Swizzle token index by 8-row group so both float2 writes (fixed r/8) and 32-lane reads (fixed t) are bank-free.
+    const auto c_at = [](int r, int t) { return A8UpEpilogue<>::template at<Tokens>(r, t ^ ((r >> 3) & 3)); };
     auto* c = reinterpret_cast<float*>(shared);
     const auto store = [&](int r, int t, int token, float v0, float v1) {
         if (token < output.columns) {
             const auto z = load_vec<Pair>(normalized + A8UpEpilogue<>::template at<Tokens>(r, t));
             const auto zf = __bfloat1622float2(z);
             const auto wsf = __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + r));
-            *reinterpret_cast<float2*>(c + A8UpEpilogue<>::template at<Tokens>(r, t)) =
+            *reinterpret_cast<float2*>(c + c_at(r, t)) =
                 make_float2(sigmoid(v0 * wsf.x) * zf.x, sigmoid(v1 * wsf.y) * zf.y);
         }
     };
@@ -415,9 +388,19 @@ __global__ __launch_bounds__(256, 2) void grouped_up_q8_kernel(const std::uint8_
     for (int t = warp; t < output.columns; t += 8) {
         float acc = 0.0f;
 #pragma unroll
-        for (int s = 0; s < 4; ++s) acc += c[A8UpEpilogue<>::template at<Tokens>(s * Features + lane, t)];
+        for (int s = 0; s < 4; ++s) acc += c[c_at(s * Features + lane, t)];
         const float xi = acc * .25F;
         output.x[std::int64_t(t) * Sg::kWidth + feat0 + lane] = xi;
+        if (xh_out != nullptr) {
+            // Exact match to moe_tile rows_kernel: group g = blockIdx.x * 2 + (lane >> 4), pair j = lane & 7
+            const float xi_hi = __shfl_down_sync(0xffffffffu, xi, 8);
+            if ((lane & 8) == 0) {
+                const __half2 h = __floats2half2_rn(xi, xi_hi);
+                const int g = blockIdx.x * 2 + (lane >> 4);
+                xh_out[std::int64_t(t) * (Sg::kWidth / 2) + g * 8 + (lane & 7)] =
+                    *reinterpret_cast<const std::uint32_t*>(&h);
+            }
+        }
         if (xq != nullptr) {
             // Exact match to native_quantize_q8_1_kernel (built with --use_fast_math, __shfl_xor_sync)
             const float amax = warp_max(fabsf(xi));

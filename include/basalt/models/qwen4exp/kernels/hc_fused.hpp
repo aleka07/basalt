@@ -55,6 +55,8 @@ struct HcFusedArgs {
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a
     /// router by the up slices
     void* xq = nullptr;
+    /// mixed's NVFP4 f16 activation rows at xt::xh_pos ([T][n_embd]), or null (2048-wide FP8 read only, T <= 16)
+    uint16_t* xh = nullptr;
     /// With a router: the shared expert's gate-input row (bf16 [n_embd], 16-byte aligned), or null.  The router items
     /// dot it with mixed as a router row (the MMVF's arithmetic) and write sigmoid of the dot per token to gate_sh, as
     /// shared_expert_multi's gate kernel does.

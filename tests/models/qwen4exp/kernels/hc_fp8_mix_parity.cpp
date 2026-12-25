@@ -35,7 +35,10 @@ uint16_t bf16(float x) {
 
 struct Out {
     std::vector<float> r, mixed, inj;
+    std::vector<uint8_t> xq, xh;
 };
+constexpr size_t kXqRow = (size_t) (H / 32) * 36;
+constexpr size_t kXhRow = (size_t) H * 2;
 }  // namespace
 
 int main() {
@@ -77,11 +80,18 @@ int main() {
           *d_inj = upload(inj), *d_gain = upload(gain);
     uint16_t* d_wi = upload(wi);
     float *d_Ro = nullptr, *d_mixed = nullptr, *d_io = nullptr;
+    uint8_t* d_xq = nullptr;
+    uint16_t* d_xh = nullptr;
     cudaMalloc(&d_Ro, (size_t) TM * KT * 4);
     cudaMalloc(&d_mixed, (size_t) TM * H * 4);
     cudaMalloc(&d_io, (size_t) TM * S * 4);
+    cudaMalloc(&d_xq, (size_t) TM * kXqRow);
+    cudaMalloc(&d_xh, (size_t) TM * kXhRow);
 
-    auto run = [&](int T, int mode, bool inject) {
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+
+    auto run = [&](int T, int mode, bool inject, bool want_xq = false, bool want_xh = false) {
         K::HcFusedArgs a;
         a.T = T;
         a.n_embd = H;
@@ -100,14 +110,18 @@ int main() {
         a.w_inject = inject ? d_wi : nullptr;
         a.inject_out = inject ? d_io : nullptr;
         a.mixed = d_mixed;
+        a.xq = want_xq ? d_xq : nullptr;
+        a.xh = want_xh ? d_xh : nullptr;
         cudaMemset(d_Ro, 0, (size_t) TM * KT * 4);
         cudaMemset(d_mixed, 0, (size_t) TM * H * 4);
         cudaMemset(d_io, 0, (size_t) TM * S * 4);
-        if (!K::hc_fp8_mix_read(a, nullptr)) {
+        if (want_xq) cudaMemset(d_xq, 0, (size_t) TM * kXqRow);
+        if (want_xh) cudaMemset(d_xh, 0, (size_t) TM * kXhRow);
+        if (!K::hc_fp8_mix_read(a, stream)) {
             std::printf("hc_fp8_mix_parity: no copy\n");
             std::exit(1);
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(stream);
         Out o;
         o.r.resize((size_t) TM * KT);
         o.mixed.resize((size_t) TM * H);
@@ -115,6 +129,14 @@ int main() {
         cudaMemcpy(o.r.data(), d_Ro, o.r.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(o.mixed.data(), d_mixed, o.mixed.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(o.inj.data(), d_io, o.inj.size() * 4, cudaMemcpyDeviceToHost);
+        if (want_xq) {
+            o.xq.resize((size_t) TM * kXqRow);
+            cudaMemcpy(o.xq.data(), d_xq, o.xq.size(), cudaMemcpyDeviceToHost);
+        }
+        if (want_xh) {
+            o.xh.resize((size_t) TM * kXhRow);
+            cudaMemcpy(o.xh.data(), d_xh, o.xh.size(), cudaMemcpyDeviceToHost);
+        }
         return o;
     };
     uint64_t sum = 1469598103934665603ull;
@@ -128,15 +150,21 @@ int main() {
     int bad = 0;
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
-            const Out wide = run(TM, mode, inject != 0);
+            const Out wide = run(TM, mode, inject != 0, true, false);
+            const Out ref16 = run(16, mode, inject != 0, true, true);
             for (int T = 1; T <= TM; ++T) {
                 const Out o = run(T, mode, inject != 0);
+                const Out of = run(T, mode, inject != 0, true, T <= 16);
                 mix(o.r, (size_t) T * KT);
                 mix(o.mixed, (size_t) T * H);
                 if (inject) mix(o.inj, (size_t) T * S);
                 for (int t = 0; t < T; ++t) {
                     bad += std::memcmp(&o.r[(size_t) t * KT], &wide.r[(size_t) t * KT], KT * 4) != 0;
                     bad += std::memcmp(&o.mixed[(size_t) t * H], &wide.mixed[(size_t) t * H], H * 4) != 0;
+                    bad += std::memcmp(&of.mixed[(size_t) t * H], &wide.mixed[(size_t) t * H], H * 4) != 0;
+                    bad += std::memcmp(&of.xq[(size_t) t * kXqRow], &wide.xq[(size_t) t * kXqRow], kXqRow) != 0;
+                    if (T <= 16)
+                        bad += std::memcmp(&of.xh[(size_t) t * kXhRow], &ref16.xh[(size_t) t * kXhRow], kXhRow) != 0;
                     if (inject) bad += std::memcmp(&o.inj[(size_t) t * S], &wide.inj[(size_t) t * S], S * 4) != 0;
                 }
             }
@@ -179,12 +207,12 @@ int main() {
                 cudaMemset(wMix, 0xaa, (size_t) WM * H * 4);
                 cudaMemset(wIo, 0xaa, (size_t) WM * S * 4);
                 for (int t = 0; t < WM; ++t) {
-                    if (!K::hc_fp8_mix_read(wargs(1, t, mode, inject != 0), nullptr)) {
+                    if (!K::hc_fp8_mix_read(wargs(1, t, mode, inject != 0), stream)) {
                         std::printf("hc_fp8_mix_parity: wide T=1 refused\n");
                         std::exit(1);
                     }
                 }
-                cudaDeviceSynchronize();
+                cudaStreamSynchronize(stream);
                 std::vector<float> rR((size_t) WM * KT), rM((size_t) WM * H), rI((size_t) WM * S);
                 cudaMemcpy(rR.data(), wRo, rR.size() * 4, cudaMemcpyDeviceToHost);
                 cudaMemcpy(rM.data(), wMix, rM.size() * 4, cudaMemcpyDeviceToHost);
@@ -194,11 +222,11 @@ int main() {
                     cudaMemset(wRo, 0x55, (size_t) WM * KT * 4);
                     cudaMemset(wMix, 0x55, (size_t) WM * H * 4);
                     cudaMemset(wIo, 0x55, (size_t) WM * S * 4);
-                    if (!K::hc_fp8_mix_read(wargs(W, 0, mode, inject != 0), nullptr)) {
+                    if (!K::hc_fp8_mix_read(wargs(W, 0, mode, inject != 0), stream)) {
                         std::printf("hc_fp8_mix_parity: wide T=%d refused\n", W);
                         std::exit(1);
                     }
-                    cudaDeviceSynchronize();
+                    cudaStreamSynchronize(stream);
                     cudaMemcpy(tR.data(), wRo, (size_t) W * KT * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(tM.data(), wMix, (size_t) W * H * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(tI.data(), wIo, (size_t) W * S * 4, cudaMemcpyDeviceToHost);
@@ -212,5 +240,6 @@ int main() {
         bad += wbad;
         for (float* p : {wR, wB, wP, wC, wS, wI, wRo, wMix, wIo}) cudaFree(p);
     }
+    cudaStreamDestroy(stream);
     return bad == 0 ? 0 : 1;
 }
