@@ -20,6 +20,7 @@
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -331,6 +332,7 @@ private:
         alignas(64) float exl3_u[MAXT][kNativeMaxFF];   // pre-Hadamard up rows for 16-row EXL3 pool splitting
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
+        Mxfp4SparsePlan sparse_plan;                   // precomputed active column groups for sparse_down tasks
     };
     const NativeFmt* nfmt_ = nullptr;
     // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up parts left to do and whether its

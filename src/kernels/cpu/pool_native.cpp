@@ -123,8 +123,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const float* ff[MAXT];
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
         static const bool avx512 = cpu_avx512_novbmi_ok();
-        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
-        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        if (avx512) {
+            const Mxfp4SparsePlan* plan = (j.nt > 0 && j.nt <= MAXT) ? &sb.sparse_plan : nullptr;
+            mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1, plan);
+        } else {
+            mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        }
         return;
     }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
@@ -212,7 +216,16 @@ void ExpertPool::down_rows_done(int e, int r0, int r1) {
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-    if (jf.sparse_down) return;
+    if (jf.sparse_down) {
+        static const bool avx512 = cpu_avx512_novbmi_ok();
+        const int nt = mjobs_[e].nt;
+        if (avx512 && nt > 0 && nt <= MAXT) {
+            const float* ff[MAXT];
+            for (int t = 0; t < nt; ++t) ff[t] = sb.ff[t];
+            mxfp4_512_sparse_down_plan(ff, nt, (int) jf.n_ff, sb.sparse_plan);
+        }
+        return;
+    }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];

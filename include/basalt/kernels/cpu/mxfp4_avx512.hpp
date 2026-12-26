@@ -33,10 +33,22 @@ bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept;
 /// (expert_layout.cpp): every build has it, AVX-512 or not.
 void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
 
+/// Precomputed active column groups for mxfp4_512_sparse_down_rows, shared across row-range tasks of one expert.
+struct Mxfp4SparsePlan {
+    static constexpr int kMaxGroups = 16384 / 32;
+    int n_active = 0;
+    uint16_t active_cg[kMaxGroups];
+    uint32_t masks[kMaxGroups];
+};
+
+/// Scans ff[0..nt-1][0..n_ff-1] once with AVX-512 to collect every 32-column group where at least one token is nonzero
+/// (or NaN). Requires cpu_avx512_novbmi_ok() and n_ff <= 16384 (multiple of 32).
+void mxfp4_512_sparse_down_plan(const float* const* ff, int nt, int n_ff, Mxfp4SparsePlan& plan);
+
 /// out[t][r] = sum_c w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down
 /// (mxfp4_permute_down_colmajor), reading only the columns where some token's ff[t][c] != 0. AVX-512 only
-/// (cpu_avx512_ok); at most 16384 columns.
+/// (cpu_avx512_novbmi_ok); at most 16384 columns. When `plan` is non-null it must match ff[0..nt-1] and nt <= 8.
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
-                                float* const* out, int r0, int r1);
+                                float* const* out, int r0, int r1, const Mxfp4SparsePlan* plan = nullptr);
 
 }  // namespace basalt::kernels::cpu

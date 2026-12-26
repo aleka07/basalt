@@ -507,7 +507,10 @@ int check_sparse_down(int H, int FF) {
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
-        const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
+        const auto sparse = wide ? +[](const uint8_t* w, int n_e, int n_f, const float* const* f, int nt, float* const* o,
+                                       int r0, int r1) {
+            cpu::mxfp4_512_sparse_down_rows(w, n_e, n_f, f, nt, o, r0, r1);
+        } : cpu::mxfp4_256_sparse_down_rows;
         const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
         const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
         const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
@@ -575,28 +578,55 @@ int check_sparse_down(int H, int FF) {
                     cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + off, nt, out, 0, H);
                     for (int t = 0; t < nt; ++t)
                         if (std::memcmp(out[t], dn_out[t], (size_t) H * sizeof(float))) ++bad_sp;
+                    cpu::Mxfp4SparsePlan plan;
+                    cpu::mxfp4_512_sparse_down_plan(ffp + off, nt, FF, plan);
+                    std::vector<std::vector<float>> planned(nt, std::vector<float>(H, -77.f));
+                    for (int t = 0; t < nt; ++t) out[t] = planned[t].data();
+                    cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp + off, nt, out, 0, H, &plan);
+                    for (int t = 0; t < nt; ++t)
+                        if (std::memcmp(out[t], dn_out[t], (size_t) H * sizeof(float))) ++bad_sp;
                 }
-                if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
-                    std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
-                    float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, 64);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 64, 320);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
-                    for (int t = 0; t < 3; ++t)
+                if ((nt == 1 || nt == 2 || nt == 3 || nt == 4 || nt == 8) && off == 0) {   // 64-row parts: the same bits as the whole rows
+                    std::vector<std::vector<float>> sl(nt, std::vector<float>(H, -99.f));
+                    float* sp[T];
+                    for (int t = 0; t < nt; ++t) sp[t] = sl[t].data();
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 0, 64);
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 64, 320);
+                    sparse(w_perm.data(), H, FF, ffp, nt, sp, 320, H);
+                    for (int t = 0; t < nt; ++t)
                         if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
                 }
             }
         }
         bad_sp += batch_bits != 0;
-        {   // a NaN h propagates as it would through the dense rows
-            std::vector<float> fn(ff[0]), on(H);
+        {   // nt = 10 exercises chunking past kMaxT (8 + 2)
+            constexpr int T10 = 10;
+            const float* f10[T10];
+            std::vector<std::vector<float>> y10(T10, std::vector<float>(H, -55.f));
+            float* o10[T10];
+            for (int t = 0; t < T10; ++t) {
+                f10[t] = ffp[t % T];
+                o10[t] = y10[t].data();
+            }
+            sparse(w_perm.data(), H, FF, f10, T10, o10, 0, H);
+            for (int t = 0; t < T10; ++t)
+                if (std::memcmp(o10[t], dn_single[t % T].data(), (size_t) H * sizeof(float)) != 0) ++bad_sp;
+        }
+        {   // a NaN h propagates on its own token and stays isolated from sibling tokens in a batch
+            std::vector<float> fn(ff[1]);
             fn[FF / 2 + 1] = std::nanf("");
-            const float* f1[1] = {fn.data()};
-            float* o1[1] = {on.data()};
-            sparse(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+            std::vector<float> fz(FF, -0.f);
+            const float* fb[4] = {ffp[0], fn.data(), fz.data(), ffp[3]};
+            std::vector<std::vector<float>> ob(4, std::vector<float>(H, -1.f));
+            float* op[4] = {ob[0].data(), ob[1].data(), ob[2].data(), ob[3].data()};
+            sparse(w_perm.data(), H, FF, fb, 4, op, 0, H);
             size_t nans = 0;
-            for (float v : on) nans += std::isnan(v);
+            for (float v : ob[1]) nans += std::isnan(v);
             if (nans != (size_t) H) ++bad_sp;
+            if (std::memcmp(ob[0].data(), dn_single[0].data(), (size_t) H * sizeof(float)) != 0) ++bad_sp;
+            if (std::memcmp(ob[3].data(), dn_single[3].data(), (size_t) H * sizeof(float)) != 0) ++bad_sp;
+            for (float v : ob[2])
+                if (v != 0.f || std::signbit(v)) ++bad_sp;
         }
         {   // E8M0 0 and 1 have subnormal half-scales. Code 2 is +1, so a large h gives an exact normal result.
             uint8_t w[64 * 17] = {};
@@ -630,7 +660,7 @@ int check_sparse_down(int H, int FF) {
 void bench_sparse_down(int H, int FF, int threads) {
     if (!cpu::cpu_avx2_ok()) return;
     const bool wide = cpu::cpu_avx512_novbmi_ok();
-    constexpr int n_exp = 128, T = 6;
+    constexpr int n_exp = 128, T = 8;
     const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
     const size_t dn_bytes = dn_row * H;
     std::mt19937 rng(7);
@@ -640,7 +670,10 @@ void bench_sparse_down(int H, int FF, int threads) {
     for (int e = 0; e < n_exp; ++e) cpu::mxfp4_permute_down_colmajor(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
     std::vector<std::vector<uint8_t>> h_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));
     std::vector<std::vector<float>> h_f(T, std::vector<float>(FF, 0.f));
-    const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
+    const auto sparse = wide ? +[](const uint8_t* w, int n_e, int n_f, const float* const* f, int nt, float* const* o,
+                                   int r0, int r1) {
+        cpu::mxfp4_512_sparse_down_rows(w, n_e, n_f, f, nt, o, r0, r1);
+    } : cpu::mxfp4_256_sparse_down_rows;
     const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
     const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     std::normal_distribution<float> nd(0.f, 0.25f);
@@ -662,6 +695,8 @@ void bench_sparse_down(int H, int FF, int threads) {
                 if (active) bytes += (size_t) H * (2 + active) / 2;
             }
         }
+        cpu::Mxfp4SparsePlan plan{};
+        if (mode == 2 && wide) cpu::mxfp4_512_sparse_down_plan(fp, nt, FF, plan);
         constexpr int reps = 4;
         std::vector<std::vector<float>> out((size_t) nthr * nt, std::vector<float>(rows));
         std::atomic<int> ready{0}, go{0};
@@ -680,6 +715,8 @@ void bench_sparse_down(int H, int FF, int threads) {
                     for (int e = 0; e < n_exp; ++e) {
                         if (mode == 0) {
                             dense(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
+                        } else if (mode == 2 && wide) {
+                            cpu::mxfp4_512_sparse_down_rows(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1, &plan);
                         } else {
                             sparse(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
                         }
@@ -709,9 +746,10 @@ void bench_sparse_down(int H, int FF, int threads) {
             fp[t] = h_f[t].data();
         }
         std::printf("  %s masks (%s)\n", shared ? "correlated" : "independent", wide ? "AVX512" : "AVX2");
-        for (int nt : {1, 2, 3, 4, 5, 6}) {
+        for (int nt : {1, 2, 3, 4, 6, 8}) {
             one("down dense q8", 0, nt, nthr);
             one("down sparse f32", 1, nt, nthr);
+            if (wide) one("down sparse plan", 2, nt, nthr);
         }
     }
 }
