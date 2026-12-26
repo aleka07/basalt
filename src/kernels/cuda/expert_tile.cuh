@@ -205,6 +205,7 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
             s_t[2] = min(TT, cnt - u * TT);
         }
         before += __shfl_sync(0xffffffffu, inc, 31);
+        if (tile < before) break;
     }
 }
 
