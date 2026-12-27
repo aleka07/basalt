@@ -170,6 +170,9 @@ other than a string read as JSON. The schema of a `json_schema` response format 
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
+incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
+
 A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
 instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
 
