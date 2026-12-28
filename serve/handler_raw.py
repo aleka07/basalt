@@ -12,7 +12,7 @@ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
-from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
 
@@ -295,7 +295,7 @@ class RawRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""

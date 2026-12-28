@@ -22,7 +22,7 @@ from serve.security import (frame_ancestors, host_allowed, host_names_for, key_m
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused, request_fields
 from serve.monitor import clear as clear_monitor, gather
-from serve.prompt import ContextOverflow
+from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
@@ -823,7 +823,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         text = req.get("prompt")
                         if not isinstance(text, str):
                             raise ValueError("prompt: a string")
-                        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+                        ids = self.svc.tok.encode(replace_surrogates(text), parse_special=True)
+                        self._json(200, {"results": [{"value": len(ids)}]})
                     elif path == "/v1/messages":
                         self._anthropic(req)
                     elif path == "/v1/messages/count_tokens":
