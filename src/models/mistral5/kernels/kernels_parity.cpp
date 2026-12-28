@@ -91,6 +91,33 @@ void test_gdp_commit() {
         }
     }
     for (float* p : {conv, ab, initial, ref, got}) cudaFree(p);
+    // Wide solo windows store 2 * kRows per layer: verify strided multi-layer commit matches separate layers bit-for-bit.
+    constexpr int kWideStride = 2 * kRows;
+    float* wconv = random_rows((size_t) layers * kWideStride * C, 0.25f, -0.125f);
+    float* wab = random_rows((size_t) layers * kWideStride * A, 0.5f, 0.5f);
+    float* winit = random_rows(layers * S, 0.5f, -0.25f);
+    float *wref = zeros<float>(layers * S), *wgot = zeros<float>(layers * S);
+    for (int n : {kRows + 1, kWideStride - 1}) {
+        cudaMemcpy(wref, winit, bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(wgot, winit, bytes, cudaMemcpyDeviceToDevice);
+        const auto wserial = [&] {
+            for (int l = 0; l < layers; ++l)
+                gdp_scan(wconv + (size_t) l * kWideStride * C, wab + (size_t) l * kWideStride * A, A, wref + l * S,
+                         wref + l * S, n, s, nullptr, nullptr);
+        };
+        wserial();
+        gdp_commit(wconv, wab, wgot, layers, n, s, nullptr, kWideStride);
+        const auto expected = host(wref, layers * S), actual = host(wgot, layers * S);
+        expect(std::memcmp(actual.data(), expected.data(), bytes) == 0, "gdp_commit(wide): the bits of separate layers");
+        if (n == kRows + 1) {
+            const double before = time_us(wserial);
+            const double after = time_us([&] { gdp_commit(wconv, wab, wgot, layers, n, s, nullptr, kWideStride); });
+            const double traffic = 2.0 * bytes + (double) layers * n * (C - s.q_cols() + A) * sizeof(float);
+            std::printf("bench gdp_commit %d rows (stride %d): separate %.2f us, together %.2f us (%.0f effective GB/s, warm)\n",
+                        n, kWideStride, before, after, traffic / (after * 1e3));
+        }
+    }
+    for (float* p : {wconv, wab, winit, wref, wgot}) cudaFree(p);
 }
 
 void test_gdp() {

@@ -41,7 +41,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
+    bool synced = false;
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
+        synced = false;
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
@@ -157,6 +159,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
         }
+        synced = true;
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -174,7 +177,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "mistral5: the tensor pair's window failed"};
             }
         }
-    } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+    } else if (!synced && core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
     } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
         return {model::Status::Error, err};

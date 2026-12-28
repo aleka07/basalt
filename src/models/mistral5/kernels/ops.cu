@@ -649,11 +649,14 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     check("gdp_scan");
 }
 
-void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream) {
+void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream,
+                int row_stride) {
     if (layers <= 0 || kept <= 0) return;
+    if (row_stride < kept) basalt::throw_runtime("mistral5 gdp_commit: row_stride below kept");
     const dim3 grid((unsigned) ((s.heads * kGdpV + kScanWarps - 1) / kScanWarps), (unsigned) layers);
     const auto launch = [&](auto kernel) {
-        bk::launch_pdl(kernel, grid, dim3(kScanWarps * 32), 0, (cudaStream_t) stream, conv, ab, state, kept, s.heads);
+        bk::launch_pdl(kernel, grid, dim3(kScanWarps * 32), 0, (cudaStream_t) stream, conv, ab, state, kept, s.heads,
+                       row_stride);
     };
     switch (s.n) {
     case 1: launch(gdp_commit_kernel<1>); break;

@@ -79,9 +79,9 @@ gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, in
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_commit_kernel(const float* conv, const float* ab, float* state,
-                                                                    int kept, int heads) {
+                                                                    int kept, int heads, int row_stride) {
     bk::pdl_wait();
-    const size_t first = (size_t) blockIdx.y * kRows;
+    const size_t first = (size_t) blockIdx.y * (size_t) row_stride;
     const int cols = heads * ((N + 1) * kGdpK + N * kGdpV), ld = heads * (1 + N);
     float* layer = state + (size_t) blockIdx.y * heads * kGdpV * kGdpK;
     scan_rows<N>(conv + first * cols, ab + first * ld, ld, layer, layer, kept, heads, nullptr);

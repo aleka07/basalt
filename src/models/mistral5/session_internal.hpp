@@ -405,6 +405,7 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                         bool* compact = nullptr);
     // session_mtp.cpp
+    void mtp_history_body(Work& w, int n, const float* h);
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
@@ -488,6 +489,7 @@ private:
     double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
     std::set<uint64_t> ds_nocapture_;        // drafter shapes whose capture found no device memory
     std::map<uint64_t, core::CapturedGraph> settle_graphs_;
+    std::set<uint64_t> settle_direct_;
     std::set<uint64_t> settle_nocapture_;
     TpPromptPath* tp_prompt_ = nullptr;
     // Draft-in-verify (tensor mode, greedy windows): a verify window whose MTP cache holds every position before it runs

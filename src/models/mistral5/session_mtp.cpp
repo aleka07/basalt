@@ -23,20 +23,26 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+// Device launches for `n` staged MTP history rows reading final states `h`.
+void Session::mtp_history_body(Work& w, int n, const float* h) {
+    const MtpWeights& mt = *m_.mtp();
+    const int E = g_.n_embd;
+    embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
+    mtp_concat(w.xr, h, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
+    mx8(w, mt.eh, w.proj, n, w.xf);
+    bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
+    sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
+}
+
 // The MTP caches of positions pos0 .. pos0 + rows: row i reads the embedding of next[i] and the final state h[i].
 bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
-    const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
-        embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
-        mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
-        mx8(w, mt.eh, w.proj, n, w.xf);
-        bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
-        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
+        mtp_history_body(w, n, h + (size_t) r0 * E);
     }
     return check(err);
 }

@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
@@ -10,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -415,6 +417,7 @@ Session::~Session() {
         if (e) cudaEventDestroy(e);
     graphs_.clear();
     ds_.graphs.clear();
+    settle_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -554,72 +557,111 @@ bool Session::settle(int64_t pos, std::string& err) {
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
     const int stride = win_rows_ > kRows ? kSoloRows : kRows;
+    const bool full_win = n == win_rows_;
+    const bool swap_gs = full_win && !win_inplace_ && graphs_.empty() && settle_graphs_.empty();
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
-    // For solo partial-acceptance windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
-    // so overlap GDP commit on side_ beside mtp_history on stream_.
-    const bool fork = !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
+    const int m = m_.mtp() && from < to ? (int) (to - from) : 0;
+    // State i predicts token i+1. The previous state sits immediately before the window's taps.
+    const size_t first = m > 0 ? (size_t) (from + 1 - win_pos_) : 0;
+    const float* const h_src = h_last_ + first * g_.n_embd;
+    const bool queued = m > 0 && history_queue(from, m, win_tok_.data() + first, h_src);
+    const bool run_mtp = m > 0 && !queued;
+    // For solo windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
+    // so overlap GDP commit or full-window state copy on side_ beside mtp_history on stream_.
+    const bool fork = !win_inplace_ && !swap_gs && run_mtp && m <= w_.R &&
                       m_.slots() == 1 && m_.batch_rows() == 0 && segs_.empty() &&
                       !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
     const cudaStream_t gst = fork ? side_ : stream_;
-    struct DrainSide {
-        cudaStream_t st;
-        ~DrainSide() { if (st) (void) cudaStreamSynchronize(st); }
-    } drain{nullptr};
-    const auto ok = [&](cudaError_t ce, const char* op) {
-        if (ce == cudaSuccess) return true;
-        err = std::string("settle ") + op + ": " + cudaGetErrorString(ce);
-        stale_ = true;
-        return false;
+    if (run_mtp && m <= w_.R) stage(w_, win_tok_.data() + first, m, from);
+    auto check_ce = [](cudaError_t ce, const char* op) {
+        if (ce != cudaSuccess) throw std::runtime_error(std::string("settle ") + op + ": " + cudaGetErrorString(ce));
     };
-    if (fork) {
-        if (!ok(cudaEventRecord(fork_ev_, stream_), "fork record") ||
-            !ok(cudaStreamWaitEvent(side_, fork_ev_, 0), "fork wait")) return false;
-        drain.st = side_;
-    }
-    try {
-        if (n < win_rows_ && stride > kRows) {
-            // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
-            const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-            for (int l = 0; l < g_.gdp_layers(); ++l) {
-                const size_t first = (size_t) l * stride;
-                gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, gst);
-            }
-        } else if (n < win_rows_) {
-            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, gst);
+    auto emit_body = [&](bool& side_live) {
+        const bk::PdlScope pdl(true, true);
+        if (fork) {
+            check_ce(cudaEventRecord(fork_ev_, stream_), "fork record");
+            check_ce(cudaStreamWaitEvent(side_, fork_ev_, 0), "fork wait");
+            side_live = true;
+        }
+        if (!full_win) {
+            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, gst, stride);
         } else if (win_inplace_) {
             // The one-row window updated gs_ in place; gs_win_ was not written.
-        } else if (graphs_.empty()) {
+        } else if (swap_gs) {
             // Batch windows read both addresses from the segment table staged each time.
             // Once a solo graph captures them the two buffers must stay in their roles.
             std::swap(gs_, gs_win_);
         } else {
-            if (!ok(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy"))
-                return false;
+            check_ce(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy");
         }
         if (!win_conv_inplace_) gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
-        if (fork && !ok(cudaEventRecord(join_ev_, side_), "join record")) return false;
+        if (fork) check_ce(cudaEventRecord(join_ev_, side_), "join record");
         if (m_.mtp()) {
-            // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
-            if (from < to) {
-                // State i predicts token i+1. The previous state sits immediately before the window's taps.
-                const size_t first = (size_t) (from + 1 - win_pos_);
-                const float* h = h_last_ + first * g_.n_embd;
-                if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
-                    !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) {
-                    stale_ = true;
-                    return false;
+            if (run_mtp) {
+                if (m <= w_.R) {
+                    mtp_history_body(w_, m, h_src);
+                } else if (!mtp_history(w_, from, m, win_tok_.data() + first, h_src, err)) {
+                    throw std::runtime_error(err);
                 }
             }
-            if (!ok(cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4,
-                                    cudaMemcpyDeviceToDevice, stream_), "last state"))
-                return false;
+            check_ce(cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4,
+                                     cudaMemcpyDeviceToDevice, stream_), "last state");
             if (fork) {
-                if (!ok(cudaStreamWaitEvent(stream_, join_ev_, 0), "join wait")) return false;
-                drain.st = nullptr;
+                check_ce(cudaStreamWaitEvent(stream_, join_ev_, 0), "join wait");
+                side_live = false;
             }
-            mtp_next_ = to;
         }
+    };
+    constexpr size_t kMaxSettleGraphs = 16;
+    const bool has_work = !full_win || !win_inplace_ || !win_conv_inplace_ || m_.mtp();
+    const bool can_cap = has_work && !swap_gs && m <= w_.R && (m == 0 || first == 0) && !queued &&
+                         m_.slots() == 1 && m_.batch_rows() == 0 && segs_.empty() &&
+                         !m_.experts()->peer() && !adapted_ && (!graphs_.empty() || !settle_graphs_.empty());
+    const uint64_t skey = ((uint64_t) n << 16) | ((uint64_t) m << 8) |
+                          ((uint64_t) (stride > kRows ? 1 : 0) << 4) |
+                          ((uint64_t) (full_win ? 1 : 0) << 3) |
+                          ((uint64_t) (win_inplace_ ? 1 : 0) << 2) |
+                          ((uint64_t) (win_conv_inplace_ ? 1 : 0) << 1) |
+                          (uint64_t) (fork ? 1 : 0);
+    bool side_live = false;
+    try {
+        if (can_cap) {
+            auto it = settle_graphs_.find(skey);
+            if (it != settle_graphs_.end()) {
+                if (!it->second.launch(stream_, err)) { stale_ = true; return false; }
+            } else if (settle_direct_.insert(skey).second || settle_nocapture_.count(skey) != 0 ||
+                       settle_graphs_.size() >= kMaxSettleGraphs) {
+                emit_body(side_live);
+            } else {
+                core::CapturedGraph gr;
+                const core::CaptureRun ran = core::capture_or_direct(
+                    gr, stream_,
+                    [&] {
+                        try {
+                            side_live = false;
+                            emit_body(side_live);
+                        } catch (...) {
+                            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                            if (cudaStreamIsCapturing(stream_, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                                cudaGraph_t abandoned = nullptr;
+                                (void) cudaStreamEndCapture(stream_, &abandoned);
+                                if (abandoned) cudaGraphDestroy(abandoned);
+                                side_live = false;
+                            }
+                            throw;
+                        }
+                    },
+                    [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                if (ran == core::CaptureRun::Failed) { stale_ = true; return false; }
+                if (ran == core::CaptureRun::Captured) settle_graphs_.emplace(skey, std::move(gr));
+                else settle_nocapture_.insert(skey);
+            }
+        } else {
+            emit_body(side_live);
+        }
+        if (m_.mtp()) mtp_next_ = to;
     } catch (const std::exception& e) {
+        if (side_live) (void) cudaStreamSynchronize(side_);
         err = e.what();
         stale_ = true;
         return false;

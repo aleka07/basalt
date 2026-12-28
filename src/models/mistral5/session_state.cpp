@@ -293,9 +293,12 @@ bool Session::evict_graphs(int64_t keep_keys) {
     const core::OnDevice on(m_.device());
     bool removed = false;
     if (keep_keys < 0) {
-        removed = !graphs_.empty() || !ds_.graphs.empty();
+        removed = !graphs_.empty() || !ds_.graphs.empty() || !settle_graphs_.empty();
         graphs_.clear();
         ds_.graphs.clear();
+        settle_graphs_.clear();
+        settle_direct_.clear();
+        settle_nocapture_.clear();
     } else {
         for (auto it = graphs_.begin(); it != graphs_.end();) {
             if (single_window_graph_keys(it->first) != keep_keys) {
