@@ -27,6 +27,11 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
 
 
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+
+
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
@@ -68,7 +73,7 @@ class ChatRoutes:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
                 else:
-                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -77,11 +82,11 @@ class ChatRoutes:
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
             self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
             self.wfile.flush()
 
     def _responses(self, req):
@@ -149,8 +154,7 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
         try:
             self._sse()
@@ -300,18 +304,17 @@ class ChatRoutes:
                     self.wfile.write(b": keep-alive\n\n")
                 else:
                     name, e = item
-                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
                 self.wfile.flush()
         except OSError:
             cancel.set()
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
             self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
             err = {"type": "error", "error": {"type": "api_error", "message": message}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
             self.wfile.flush()
