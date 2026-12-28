@@ -87,6 +87,7 @@ slot by the longest shared prefix, then the least recently used; a conversation 
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first (but see the rule for a much longer conversation above); with every slot owned, the session's own least recently used one comes before another session's.
+When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
 
 ### Prompts beside decoding slots
 
