@@ -525,13 +525,24 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
-        // 8.9 has no TMA: its TM kernels stage with cp.async from Args::w, so the maps are made only where they are read
+        // 8.9 has no TMA: its TM kernels stage with cp.async from Args::w, so the maps are made only where they are read.
+        // Cache compute capability per device and avoid clearing unrelated prior CUDA errors on sm_89.
+        static std::atomic<int> major_by_dev[64]{};
         int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            major >= 9)
-            for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
-        else
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (dev >= 0 && dev < 64) major = major_by_dev[dev].load(std::memory_order_relaxed);
+            if (major == 0) {
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+                    if (dev >= 0 && dev < 64) major_by_dev[dev].store(major, std::memory_order_relaxed);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        } else {
             (void) cudaGetLastError();
+        }
+        if (major >= 9)
+            for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
     } else {
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);
