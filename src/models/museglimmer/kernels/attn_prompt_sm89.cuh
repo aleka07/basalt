@@ -1,7 +1,145 @@
 // attn_prompt below sm_90, included by attn_prompt.cu, without tensor copies or transaction barriers: a kernel that streams tiles
 // of fp16 cells in, and one that loads a tile at a time from a cache of any format, for a quantized cache with no room to be
-// written out. In the second every warp loads a tile of keys and values into one swizzled stage, then the consumer warps run
-// the sm_90 fragment math. Cells past the chunks end read as zeros, like the tensor maps out-of-bounds fill.
+// written out. Both share the same KV-head-grouped block coordinates and tile math (ada_tile_step), so staged and inline paths
+// produce identical bits. Global layers (window == 0) accumulate 32-channel score partials and 1-tile value partials in fp16
+// before adding into fp32 (matching upstream #5116); window layers accumulate in fp32 throughout.
+
+// Group blocks by key/value head (matching attn_prompt_kernel) so concurrent blocks share the same KV head stream in L2.
+__device__ __forceinline__ void ada_block_coords(const PromptArgs& a, int b, int n_kv, int& h, int& j, bool& big) {
+    big = b < a.big;
+    if (big) {
+        const int big_per_h = a.big / n_kv;
+        h = b / big_per_h;
+        j = b - h * big_per_h;
+    } else {
+        const int small_per_h = (a.split + a.small - 1) / a.small;
+        const int rem = b - a.big;
+        h = rem / small_per_h;
+        j = rem - h * small_per_h;
+    }
+}
+
+// One tile of kKeys keys and values: QK, online fp32 softmax (base 2), and PV.
+// kHalf = true (global layers): 32-channel QK and 1-tile PV partial sums in fp16 tensor cores, folded into fp32.
+// kHalf = false (sliding-window layers): fp32 tensor-core accumulation throughout.
+template <int kKeys, bool kHalf>
+__device__ __forceinline__ void ada_tile_step(int tile, const __half* Kt, const __half* Vt,
+                                              const unsigned (&qf)[HD / 16][4], const int (&rlo)[2], const int (&rhi)[2],
+                                              int lane, int t, float (&m)[2], float (&l)[2], float (&o)[HD / 8][4]) {
+    constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
+    unsigned pa[kKeys / 16][4];
+    float gain[2];
+    {
+        float s[NK][4] = {};
+        if constexpr (kHalf) {
+            constexpr int kPart = 32 / 16;
+#pragma unroll
+            for (int part = 0; part < KS / kPart; ++part) {
+#pragma unroll
+                for (int kb = 0; kb < kKeys / 16; ++kb) {
+                    unsigned d0[2] = {}, d1[2] = {};
+#pragma unroll
+                    for (int ks = part * kPart; ks < (part + 1) * kPart; ++ks) {
+                        unsigned b0, b1, b2, b3;
+                        ldsm4(b0, b1, b2, b3,
+                              Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                        mma_h(d0, qf[ks], b0, b1);
+                        mma_h(d1, qf[ks], b2, b3);
+                    }
+                    const float2 x0 = halves(d0[0]), y0 = halves(d0[1]);
+                    s[2 * kb][0] += x0.x, s[2 * kb][1] += x0.y, s[2 * kb][2] += y0.x, s[2 * kb][3] += y0.y;
+                    const float2 x1 = halves(d1[0]), y1 = halves(d1[1]);
+                    s[2 * kb + 1][0] += x1.x, s[2 * kb + 1][1] += x1.y, s[2 * kb + 1][2] += y1.x, s[2 * kb + 1][3] += y1.y;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb)
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks) {
+                    unsigned b0, b1, b2, b3;
+                    ldsm4(b0, b1, b2, b3,
+                          Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                    mma(s[2 * kb], qf[ks], b0, b1);
+                    mma(s[2 * kb + 1], qf[ks], b2, b3);
+                }
+        }
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float v[NK][2], mx = -INFINITY;
+            const bool full_in = tile * kKeys >= rlo[e] && (tile + 1) * kKeys - 1 <= rhi[e];
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    if (full_in) {
+                        v[nt][c] = s[nt][2 * e + c] * kLog2e;
+                    } else {
+                        const int key = tile * kKeys + nt * 8 + 2 * t + c;
+                        v[nt][c] = key >= rlo[e] && key <= rhi[e] ? s[nt][2 * e + c] * kLog2e : -INFINITY;
+                    }
+                    mx = fmaxf(mx, v[nt][c]);
+                }
+            mx = qmax(mx);
+            const float mn = fmaxf(m[e], mx), corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            float sum = 0.f;
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                const float p00 = v[2 * kb][0] == -INFINITY ? 0.f : ex2(v[2 * kb][0] - mn);
+                const float p01 = v[2 * kb][1] == -INFINITY ? 0.f : ex2(v[2 * kb][1] - mn);
+                const float p10 = v[2 * kb + 1][0] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][0] - mn);
+                const float p11 = v[2 * kb + 1][1] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][1] - mn);
+                sum += p00;
+                sum += p01;
+                sum += p10;
+                sum += p11;
+                pa[kb][e] = h2(p00, p01);
+                pa[kb][2 + e] = h2(p10, p11);
+            }
+            l[e] = l[e] * corr + sum;
+            m[e] = mn;
+            if constexpr (kHalf) {
+                gain[e] = corr;
+            } else {
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
+            }
+        }
+    }
+    if constexpr (kHalf) {
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+            unsigned d0[2] = {}, d1[2] = {};
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                unsigned b0, b1, b2, b3;
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                mma_h(d0, pa[kb], b0, b1);
+                mma_h(d1, pa[kb], b2, b3);
+            }
+            const float2 x0 = halves(d0[0]), y0 = halves(d0[1]);
+            o[dt][0] = o[dt][0] * gain[0] + x0.x, o[dt][1] = o[dt][1] * gain[0] + x0.y;
+            o[dt][2] = o[dt][2] * gain[1] + y0.x, o[dt][3] = o[dt][3] * gain[1] + y0.y;
+            const float2 x1 = halves(d1[0]), y1 = halves(d1[1]);
+            o[dt + 1][0] = o[dt + 1][0] * gain[0] + x1.x, o[dt + 1][1] = o[dt + 1][1] * gain[0] + x1.y;
+            o[dt + 1][2] = o[dt + 1][2] * gain[1] + y1.x, o[dt + 1][3] = o[dt + 1][3] * gain[1] + y1.y;
+        }
+    } else {
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                unsigned b0, b1, b2, b3;
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                mma(o[dt], pa[kb], b0, b1);
+                mma(o[dt + 1], pa[kb], b2, b3);
+            }
+        }
+    }
+}
 
 template <int KF, int kKeys>
 struct CfgAda {
@@ -12,19 +150,20 @@ struct CfgAda {
     static constexpr size_t smem() { return (size_t) kStage; }
 };
 
-template <int KF, int kKeys>
+template <int KF, int kKeys, bool kHalf>
 __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
     attn_prompt_kernel_ada(const PromptArgs a, int rows, int64_t cells, int64_t scale_at) {
     using C = CfgAda<KF, kKeys>;
-    static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
+    static constexpr int KS = HD / 16, NT = HD / 8;
     extern __shared__ __align__(1024) uint8_t sm[];
     __half* const tile_kv = reinterpret_cast<__half*>(sm);
     const LayerShape sh = a.sh;
     const int G = sh.n_head / sh.n_kv, W = sh.window;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
-    // the block's positions [first, last], as the sm_90+ kernel splits them (shape())
-    const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
-    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
+    int h, j;
+    bool big;
+    ada_block_coords(a, blockIdx.x, sh.n_kv, h, j, big);
+    const int top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
     const int P = last - first + 1;
     const int active = (P * G + 15) / 16;
@@ -118,63 +257,7 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
         load(tile);
         __syncthreads();
         if (!computes) continue;
-        const __half* Kt = tile_kv;
-        const __half* Vt = tile_kv + kKeys * HD;
-        float s[NK][4] = {};
-#pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb)
-#pragma unroll
-            for (int ks = 0; ks < KS; ++ks) {
-                unsigned b0, b1, b2, b3;
-                ldsm4(b0, b1, b2, b3,
-                      Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                mma(s[2 * kb], qf[ks], b0, b1);
-                mma(s[2 * kb + 1], qf[ks], b2, b3);
-            }
-        float p[2][NK][2];
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            float v[NK][2], mx = -INFINITY;
-#pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
-                    v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
-                    mx = fmaxf(mx, v[nt][c]);
-                }
-            mx = qmax(mx);
-            const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
-            float sum = 0.f;
-#pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
-                    sum += p[e][nt][c];
-                }
-            l[e] = l[e] * corr + sum;
-            m[e] = mn;
-#pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
-            }
-        }
-#pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {
-            const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
-#pragma unroll
-            for (int dt = 0; dt < NT; dt += 2) {
-                unsigned b0, b1, b2, b3;
-                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-                mma(o[dt], pa, b0, b1);
-                mma(o[dt + 1], pa, b2, b3);
-            }
-        }
+        ada_tile_step<kKeys, kHalf>(tile, tile_kv, tile_kv + kKeys * HD, qf, rlo, rhi, lane, t, m, l, o);
     }
     if (!computes) return;
 #pragma unroll
@@ -207,7 +290,7 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
     const int64_t scale_at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes (int8, NVFP4)
     const dim3 grid((unsigned) shape(a, rows, G, kConsumers));
-    const auto kernel = attn_prompt_kernel_ada<KF, kKeys>;
+    const auto kernel = a.sh.window == 0 ? attn_prompt_kernel_ada<KF, kKeys, true> : attn_prompt_kernel_ada<KF, kKeys, false>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     kernel<<<grid, C::kThreads, C::smem(), st>>>(a, rows, cells, scale_at);
 }
@@ -216,15 +299,18 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
 // written out once as fp16 cells for the layer (stage_kv_to_fp16_kernel). A position gets the same bits whatever rows it runs with.
 constexpr int kAdaWarps = 12, kAdaKeys = 32, kAdaStages = 4;
 
+template <bool kHalf>
 __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(const PromptArgs a, int rows, int64_t cells, const uint8_t* __restrict__ kb,
-                                                                              const uint8_t* __restrict__ vb, int64_t cs, int64_t vcs) {
-    constexpr int KS = HD / 16, NT = HD / 8, NK = kAdaKeys / 8, TILE = 2 * kAdaKeys * HD * 2, NTH = kAdaWarps * 32;
+                                                                               const uint8_t* __restrict__ vb, int64_t cs, int64_t vcs) {
+    constexpr int KS = HD / 16, NT = HD / 8, TILE = 2 * kAdaKeys * HD * 2, NTH = kAdaWarps * 32;
     extern __shared__ __align__(1024) uint8_t sm[];
     const LayerShape sh = a.sh;
     const int G = sh.n_head / sh.n_kv, Wn = sh.window;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
-    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kAdaWarps / G : a.small;
+    int h, j;
+    bool big;
+    ada_block_coords(a, blockIdx.x, sh.n_kv, h, j, big);
+    const int top = big ? rows : a.split, per = big ? 16 * kAdaWarps / G : a.small;
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per), P = last - first + 1;
     const bool computes = wp < (P * G + 15) / 16;
     const int kmax = (int) a.pos0 + last, kmin = Wn > 0 ? max(0, (int) a.pos0 + first - Wn + 1) : 0;
@@ -246,8 +332,7 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    int rlo[2] = {0, 0}, rhi[2] = {0, 0}, rrow[2] = {0, 0}, rhead[2] = {0, 0};
-    bool rok[2] = {false, false};
+    int rlo[2] = {0, 0}, rhi[2] = {0, 0};
     unsigned qf[KS][4] = {};
     float o[NT][4];
 #pragma unroll
@@ -256,14 +341,15 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
 #pragma unroll
     for (int i = 0; i < kAdaStages - 1; ++i) load(t0 + i);
     if (computes) {
+        int rrow[2], rhead[2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int rr = wp * 16 + g + 8 * e;
-            rok[e] = rr < P * G;
-            rrow[e] = rok[e] ? first + rr % P : last;
-            rhead[e] = h * G + (rok[e] ? rr / P : 0);
+            const bool rok = rr < P * G;
+            rrow[e] = rok ? first + rr % P : last;
+            rhead[e] = h * G + (rok ? rr / P : 0);
             rhi[e] = (int) a.pos0 + rrow[e];
-            rlo[e] = Wn > 0 ? rhi[e] - Wn + 1 : 0;
+            rlo[e] = kHalf ? 0 : (Wn > 0 ? rhi[e] - Wn + 1 : 0);
         }
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
@@ -280,74 +366,18 @@ __global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(c
         load(tile + kAdaStages - 1);
         if (!computes) continue;
         const __half* const Kt = reinterpret_cast<const __half*>(sm + ((tile - t0) % kAdaStages) * TILE);
-        const __half* const Vt = Kt + kAdaKeys * HD;
-        float p[2][NK][2];
-        {
-            float s[NK][4] = {};
-#pragma unroll
-            for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2)
-#pragma unroll
-                for (int ks = 0; ks < KS; ++ks) {
-                    unsigned b0, b1, b2, b3;
-                    ldsm4(b0, b1, b2, b3, Kt + sw<kAdaKeys>(kb2 * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                    mma(s[2 * kb2], qf[ks], b0, b1);
-                    mma(s[2 * kb2 + 1], qf[ks], b2, b3);
-                }
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v[NK][2], mx = -INFINITY;
-#pragma unroll
-                for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const int key = tile * kAdaKeys + nt * 8 + 2 * t + c;
-                        v[nt][c] = key >= rlo[e] && key <= rhi[e] ? s[nt][2 * e + c] * kLog2e : -INFINITY;
-                        mx = fmaxf(mx, v[nt][c]);
-                    }
-                mx = qmax(mx);
-                const float mn = fmaxf(m[e], mx), corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
-                float sum = 0.f;
-#pragma unroll
-                for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
-                        sum += p[e][nt][c];
-                    }
-                l[e] = l[e] * corr + sum;
-                m[e] = mn;
-#pragma unroll
-                for (int dt = 0; dt < NT; ++dt) {
-                    o[dt][2 * e] *= corr;
-                    o[dt][2 * e + 1] *= corr;
-                }
-            }
-        }
-        unsigned pa[kAdaKeys / 16][4];
-#pragma unroll
-        for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2) {
-            pa[kb2][0] = h2(p[0][2 * kb2][0], p[0][2 * kb2][1]), pa[kb2][1] = h2(p[1][2 * kb2][0], p[1][2 * kb2][1]);
-            pa[kb2][2] = h2(p[0][2 * kb2 + 1][0], p[0][2 * kb2 + 1][1]), pa[kb2][3] = h2(p[1][2 * kb2 + 1][0], p[1][2 * kb2 + 1][1]);
-        }
-#pragma unroll
-        for (int dt = 0; dt < NT; dt += 2) {
-#pragma unroll
-            for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2) {
-                unsigned b0, b1, b2, b3;
-                ldsm4t(b0, b1, b2, b3, Vt + sw<kAdaKeys>(kb2 * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-                mma(o[dt], pa[kb2], b0, b1);
-                mma(o[dt + 1], pa[kb2], b2, b3);
-            }
-        }
+        ada_tile_step<kAdaKeys, kHalf>(tile, Kt, Kt + kAdaKeys * HD, qf, rlo, rhi, lane, t, m, l, o);
     }
     if (!computes) return;
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float L = qsum(l[e]);
-        if (!rok[e]) continue;
+        const int rr = wp * 16 + g + 8 * e;
+        if (rr >= P * G) continue;
+        const int rrow = first + rr % P, rhead = h * G + rr / P;
         const float inv = 1.f / L;
-        float* const out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
-        const float* const gt = a.gate + (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
+        float* const out = a.out + ((size_t) rrow * sh.n_head + rhead) * HD + 2 * t;
+        const float* const gt = a.gate + (size_t) rrow * a.ld_gate + (size_t) rhead * HD + 2 * t;
 #pragma unroll
         for (int dt = 0; dt < NT; ++dt) {
             const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
@@ -376,7 +406,8 @@ bool launch_ada_stream(PromptArgs a, int rows, int G, void* ks, void* vs, size_t
     }
     const dim3 grid((unsigned) shape(a, rows, G, kAdaWarps));
     constexpr int smem = kAdaStages * 2 * kAdaKeys * HD * 2;
-    cudaFuncSetAttribute(attn_prompt_stream_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    attn_prompt_stream_kernel<<<grid, kAdaWarps * 32, smem, st>>>(a, rows, cells, kb, vb, cs, vcs);
+    const auto kernel = a.sh.window == 0 ? attn_prompt_stream_kernel<true> : attn_prompt_stream_kernel<false>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    kernel<<<grid, kAdaWarps * 32, smem, st>>>(a, rows, cells, kb, vb, cs, vcs);
     return true;
 }
